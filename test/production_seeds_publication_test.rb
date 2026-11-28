@@ -8,7 +8,7 @@ require "open3"
 class ProductionSeedsPublicationTest < Minitest::Test
   def preflight(values)
     source = YAML.safe_load(File.read(File.expand_path("../.github/workflows/ci.yml", __dir__)))
-    step = source.fetch("jobs").fetch("publish-production").fetch("steps").find { |item| item["name"] == "Seal the production credentials to the edge-prod-1 recipient" }
+    step = source.fetch("jobs").fetch("publish-production").fetch("steps").find { |item| item["name"] == "Seal the production credentials to the edge-dev-1 recipient" }
     # Execute the actual publication validation, ending before any network/write.
     script = step.fetch("run").split("# Core's DatabaseTarget", 2).first
     expected = %w[PARTNER_LOOKUP_TOKEN CHANNEL_ASSERTION_SECRET]

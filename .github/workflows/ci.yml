@@ -53,7 +53,7 @@ jobs:
         include:
           - pg_release: "17"
             pg_image: postgres:17-alpine
-          # Match the immutable production PostgreSQL 18.6 image on edge-prod-1.
+          # Match the immutable production PostgreSQL 18.6 image on edge-dev-1.
           - pg_release: "18.6"
             pg_image: postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
     env:
@@ -178,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Seal the production credentials to the edge-prod-1 recipient
+      - name: Seal the production credentials to the edge-dev-1 recipient
         env:
           MARKET_POSTGRES_PASSWORD: ${{ secrets.MARKET_POSTGRES_PASSWORD }}
           PUBLIC_API_TOKEN: ${{ secrets.PUBLIC_API_TOKEN }}
@@ -219,10 +219,14 @@ jobs:
             echo "::error::market-api-production maps different secret names than this envelope carries." >&2
             exit 1
           }
-          server="$(curl -fsSL https://raw.githubusercontent.com/aiaiaiai-org/infra/master/contracts/servers/edge-prod-1.yaml)"
+          server="$(curl -fsSL https://raw.githubusercontent.com/aiaiaiai-org/infra/master/contracts/servers/edge-dev-1.yaml)"
+          grep -Fxq '    - market-api-production' <<<"$server" || {
+            echo "::error::edge-dev-1 does not own market-api-production." >&2
+            exit 1
+          }
           recipient="$(sed -n 's/^  encryptionRecipient: //p' <<<"$server")"
           [[ "$recipient" =~ ^ssh-ed25519\ [A-Za-z0-9+/]{68}$ ]] || {
-            echo "::error::edge-prod-1 publishes no valid encryptionRecipient." >&2
+            echo "::error::edge-dev-1 publishes no valid encryptionRecipient." >&2
             exit 1
           }
           sudo apt-get update -qq

@@ -116,6 +116,27 @@ The channel adapter validates and constructs provider data. Core stores it as
 opaque JSON and returns a stable internal user UUID. Repeated authentication
 updates that external identity without replacing the internal user.
 
+A channel that has verified a second identity of a person it already knows
+links it to that person's user, so either sign-in reaches the same user:
+
+```sh
+curl -sS http://localhost:9292/v1/auth/external/link \
+  -H 'authorization: Bearer client-secret' \
+  -H 'content-type: application/json' \
+  -d '{
+    "to": { "provider": "channel.example", "provider_user_id": "123456789" },
+    "provider": "identity.example",
+    "provider_user_id": "subject",
+    "provider_data": {}
+  }'
+```
+
+It answers `201` with the user and all its identities when it links, and `200`
+when that identity already belonged to the user. It never merges users: `404`
+when `to` is unknown, and `409` with `identity_linked_elsewhere` when the
+identity belongs to another user, `provider_already_linked` when the user
+already has another identity of that provider, or `user_not_active`.
+
 Trusted operator clients use the same contract under `/operator` and receive the
 `broker` role:
 

@@ -68,6 +68,8 @@ module ZeroXDA
 
       Authentication = Data.define(:user, :identity, :created)
       UserProfile = Data.define(:user, :identities)
+      # linked is false when the identity already belonged to this user.
+      Link = Data.define(:user, :identities, :linked)
     end
   end
 end

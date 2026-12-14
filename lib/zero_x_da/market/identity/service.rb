@@ -41,6 +41,28 @@ module ZeroXDA
           end
         end
 
+        # Adds another provider's identity to the user that already owns
+        # `to_provider`/`to_provider_user_id`, so either sign-in reaches the
+        # same market user. It never merges users: an identity that belongs to
+        # someone else, or a second identity of one provider, is a conflict.
+        def link(to_provider:, to_provider_user_id:, provider:, provider_user_id:, provider_data: {})
+          to_provider = normalize_provider(to_provider)
+          to_provider_user_id = normalize_provider_user_id(to_provider_user_id)
+          provider = normalize_provider(provider)
+          provider_user_id = normalize_provider_user_id(provider_user_id)
+          provider_data = Core::RecordSupport.document(provider_data, field: "provider data")
+          attempts = 0
+
+          begin
+            attempts += 1
+            link_once(to_provider, to_provider_user_id, provider, provider_user_id, provider_data)
+          rescue Core::Conflict => error
+            raise unless retryable_authentication_conflict?(error) && attempts < MAX_AUTHENTICATION_ATTEMPTS
+
+            retry
+          end
+        end
+
         def active_users
           @store.list_users(status: "active")
         end
@@ -87,6 +109,66 @@ module ZeroXDA
               create_user_and_identity(store, provider, provider_user_id, provider_data, role)
             end
           end
+        end
+
+        def link_once(to_provider, to_provider_user_id, provider, provider_user_id, provider_data)
+          @store.transaction do |store|
+            anchor = store.find_identity(provider: to_provider, provider_user_id: to_provider_user_id)
+            raise Core::NotFound.new("external_identity", "#{to_provider}:#{to_provider_user_id}") unless anchor
+
+            user = fetch_active_user(store, anchor.user_id)
+            existing = store.find_identity(provider: provider, provider_user_id: provider_user_id)
+            if existing && existing.user_id != user.id
+              raise Core::Conflict.new(
+                "identity already belongs to another user",
+                code: "identity_linked_elsewhere",
+                details: { provider: provider }
+              )
+            end
+
+            if existing
+              refresh_identity(store, existing, provider_data)
+              linked = false
+            else
+              if store.identities_for_user(user.id).any? { |identity| identity.provider == provider }
+                raise Core::Conflict.new(
+                  "user already has an identity of this provider",
+                  code: "provider_already_linked",
+                  details: { provider: provider }
+                )
+              end
+
+              store.insert_identity(
+                ExternalIdentity.new(
+                  id: new_id,
+                  user_id: user.id,
+                  provider: provider,
+                  provider_user_id: provider_user_id,
+                  provider_data: provider_data,
+                  created_at: current_time
+                )
+              )
+              linked = true
+            end
+
+            Link.new(user: user, identities: store.identities_for_user(user.id).freeze, linked: linked)
+          end
+        end
+
+        def refresh_identity(store, identity, provider_data)
+          now = current_time
+          replacement = ExternalIdentity.new(
+            id: identity.id,
+            user_id: identity.user_id,
+            provider: identity.provider,
+            provider_user_id: identity.provider_user_id,
+            provider_data: provider_data,
+            created_at: identity.created_at,
+            updated_at: now,
+            last_authenticated_at: now,
+            version: identity.version + 1
+          )
+          store.replace_identity(replacement, expected_version: identity.version)
         end
 
         def authenticate_existing(store, identity, provider_data, role)

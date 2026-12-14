@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `POST /v1/auth/external/link` adds a verified identity of another provider
+  to the user that owns an existing identity, so both sign-ins reach the same
+  user. It never merges users: an identity that already belongs to another
+  user, or a second identity of one provider, is a `409`. No migration: the
+  identity table already holds one identity per provider per user.
 - Signed channel assertions: a channel adapter in its own process proves the
   verified customer to the issuer-order routes with a short-lived
   `X-Market-Customer-Assertion`, checked against the market's own identity

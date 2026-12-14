@@ -128,7 +128,66 @@ class ExternalIdentityAPITest < Minitest::Test
     assert_equal "forbidden", JSON.parse(response.body).dig("errors", 0, "code")
   end
 
+  def test_links_another_provider_to_an_existing_user
+    owner = JSON.parse(post_auth(provider: "telegram", provider_user_id: 77).body).fetch("data")
+
+    response = post_link(provider: "aiaiaiai", provider_user_id: "sub-a", provider_data: { pub_dress: "0x1" },
+                         to: { provider: "telegram", provider_user_id: "77" })
+
+    assert_equal 201, response.status
+    user = JSON.parse(response.body).fetch("data")
+    assert_equal owner.fetch("id"), user.fetch("id")
+    assert user.dig("meta", "linked")
+    assert_equal %w[aiaiaiai telegram], user.dig("attributes", "identities").map { |item| item.fetch("provider") }
+
+    again = post_link(provider: "aiaiaiai", provider_user_id: "sub-a", to: { provider: "telegram", provider_user_id: 77 })
+    assert_equal 200, again.status
+    refute JSON.parse(again.body).dig("data", "meta", "linked")
+    assert_equal owner.fetch("id"), JSON.parse(post_auth(provider: "aiaiaiai", provider_user_id: "sub-a").body).dig("data", "id")
+  end
+
+  def test_link_conflicts_instead_of_merging_users
+    post_auth(provider: "telegram", provider_user_id: 77)
+    post_auth(provider: "aiaiaiai", provider_user_id: "sub-a")
+
+    response = post_link(provider: "aiaiaiai", provider_user_id: "sub-a", to: { provider: "telegram", provider_user_id: 77 })
+
+    assert_equal 409, response.status
+    assert_equal "identity_linked_elsewhere", JSON.parse(response.body).dig("errors", 0, "code")
+  end
+
+  def test_link_reports_a_missing_owner_and_missing_fields
+    missing = post_link(provider: "aiaiaiai", provider_user_id: "sub-a", to: { provider: "telegram", provider_user_id: 1 })
+    assert_equal 404, missing.status
+
+    without_to = post_link(provider: "aiaiaiai", provider_user_id: "sub-a")
+    assert_equal 400, without_to.status
+    assert_equal "to", JSON.parse(without_to.body).dig("errors", 0, "details", "field")
+
+    malformed = post_link(provider: "aiaiaiai", provider_user_id: "sub-a", to: "telegram:77")
+    assert_equal 422, malformed.status
+  end
+
+  def test_link_requires_the_bearer_token
+    response = @client.post(
+      "/v1/auth/external/link",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate(provider: "aiaiaiai", provider_user_id: "s", to: { provider: "telegram", provider_user_id: 1 })
+    )
+
+    assert_equal 401, response.status
+  end
+
   private
+
+  def post_link(body)
+    @client.post(
+      "/v1/auth/external/link",
+      "HTTP_AUTHORIZATION" => "Bearer client-secret",
+      "CONTENT_TYPE" => "application/json",
+      input: JSON.generate(body)
+    )
+  end
 
   def post_auth(body)
     @client.post(

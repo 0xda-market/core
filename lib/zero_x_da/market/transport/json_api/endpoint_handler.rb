@@ -72,6 +72,22 @@ module ZeroXDA
             resource_response(status, present_authentication(authentication))
           end
 
+          def link_external(request)
+            body = @request_parser.request_document(request)
+            to = body.fetch("to")
+            raise ArgumentError, "to must be an object" unless to.is_a?(Hash)
+
+            link = @identity_service.link(
+              to_provider: to.fetch("provider"),
+              to_provider_user_id: to.fetch("provider_user_id"),
+              provider: body.fetch("provider"),
+              provider_user_id: body.fetch("provider_user_id"),
+              provider_data: body.fetch("provider_data", {})
+            )
+            resource = present_user_identities(link.user, link.identities)
+            resource_response(link.linked ? 201 : 200, resource.merge("meta" => { "linked" => link.linked }))
+          end
+
           def products(request)
             currency = @request_parser.requested_currency(request)
             locale = @request_parser.requested_locale(request)
@@ -327,13 +343,17 @@ module ZeroXDA
           end
 
           def present_user_profile(profile)
+            present_user_identities(profile.user, profile.identities)
+          end
+
+          def present_user_identities(user, identities)
             {
               "type" => "user",
-              "id" => profile.user.id,
+              "id" => user.id,
               "attributes" => {
-                "role" => profile.user.role,
-                "status" => profile.user.status,
-                "identities" => profile.identities.map { |identity| present_identity(identity) }
+                "role" => user.role,
+                "status" => user.status,
+                "identities" => identities.map { |identity| present_identity(identity) }
               }
             }
           end

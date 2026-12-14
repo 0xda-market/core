@@ -65,6 +65,9 @@ module ZeroXDA
             if method == "POST" && path == "/v1/auth/external" && available?(:authenticate_external)
               return route(:authenticate_external)
             end
+            if method == "POST" && path == "/v1/auth/external/link" && available?(:authenticate_external)
+              return route(:link_external)
+            end
             if method == "GET" && path == "/v1/products" && available?(:products)
               return route(:products)
             end

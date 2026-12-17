@@ -36,6 +36,17 @@ module ZeroXDA
         end
 
         def quote(customer_user_id:, sku:, quantity: 1, recipient: nil, context: {})
+          if sku.to_s == "0x1_xping_ion"
+            raise Core::Forbidden.new("Ion requires a 0x1 visit")
+          end
+          quote_product(customer_user_id: customer_user_id, sku: sku, quantity: quantity, recipient: recipient, context: context)
+        end
+
+        def quote_ion(customer_user_id:)
+          quote_product(customer_user_id: customer_user_id, sku: "0x1_xping_ion", quantity: 1, recipient: nil, context: {})
+        end
+
+        private def quote_product(customer_user_id:, sku:, quantity:, recipient:, context:)
           raise ArgumentError, "context must be an object" unless context.is_a?(Hash)
 
           customer_id = Core::RecordSupport.identifier(

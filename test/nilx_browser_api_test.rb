@@ -35,10 +35,33 @@ class NilxBrowserAPITest < Minitest::Test
       calls << input
       Struct.new(:user).new(Struct.new(:id).new("market-person"))
     end
+    @ion = Object.new
+    @ion.define_singleton_method(:checkout) do |context, buy:|
+      calls << [context.fetch("market_user_id"), buy]
+      { status: "pending" }
+    end
+    @ion.define_singleton_method(:receipt) { |_subject| nil }
     @client = Rack::MockRequest.new(ZeroXDA::Market::Transport::NilxBrowserAPI.new(
-      store: Store.new, identity_service: identity, token: "a" * 32, clock: -> { @now }
+      store: Store.new, identity_service: identity, ion: @ion, token: "a" * 32, clock: -> { @now }
     ))
     @context = { subject: "b" * 64, point: "золоті", seeds: "400", avaia: { longitude: 30.5, latitude: 50.4 } }
+  end
+
+  def test_ion_never_accepts_browser_receipts_or_buyer_overrides
+    assert_equal 401, @client.get("/ion").status
+    assert_equal 401, @client.post("/ion/receipt").status
+    @context.merge!(visit_id: "v" * 43, recipient: "0x0sky", return_path: "/")
+    cookie = exchange(JSON.parse(issue.body).fetch("code"))["set-cookie"].split(";").first
+    headers = { "HTTP_COOKIE" => cookie, "HTTP_ORIGIN" => "https://0xda-market.nilx.one",
+                "CONTENT_TYPE" => "application/json" }
+    body = { sku: "0x1_xping_ion", amount: "11.99", currency: "USDT" }
+    assert_equal 403, @client.post("/ion", headers.merge(input: JSON.generate(body))).status
+    headers["HTTP_X_MARKET_CSRF"] = "1"
+    [body.merge(amount: "1"), body.merge(subject: "other"), body.merge(status: "paid")].each do |bad|
+      assert_equal 422, @client.post("/ion", headers.merge(input: JSON.generate(bad))).status
+    end
+    assert_equal 200, @client.post("/ion", headers.merge(input: JSON.generate(body))).status
+    assert_equal ["market-person", true], @calls.last
   end
 
   def issue

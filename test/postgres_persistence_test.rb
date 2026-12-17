@@ -15,6 +15,18 @@ require "zero_x_da/market/catalog/service"
 require "zero_x_da/market/listings/postgres_store"
 require "zero_x_da/market/listings/service"
 
+require "rack/mock"
+require "zero_x_da/market/transport/manual_api"
+require "zero_x_da/market/transport/manual_payment_confirmation"
+require "zero_x_da/market/transport/nilx_browser_api"
+require "zero_x_da/market/marketplace/ion_checkout"
+require "zero_x_da/market/marketplace/service"
+require "zero_x_da/market/pricing/postgres_store"
+require "zero_x_da/market/pricing/service"
+require "zero_x_da/market/settlement/manual_provider"
+require "zero_x_da/market/settlement/postgres_store"
+require "zero_x_da/market/settlement/integration"
+
 class PostgresPersistenceTest < Minitest::Test
   DATABASE_URL = ENV["TEST_DATABASE_URL"]
 
@@ -123,6 +135,7 @@ class PostgresPersistenceTest < Minitest::Test
         027_issuer_order_terms
         028_market_point_addresses
         029_subscription_market_broker
+        030_xping_ion
       ],
       versions
     )
@@ -256,6 +269,109 @@ class PostgresPersistenceTest < Minitest::Test
     assert_equal first.user.id, second.user.id
     assert_equal first.identity.id, second.identity.id
     assert_equal "770", second.identity.provider_data.fetch("chat_id")
+  end
+
+  def test_ion_uses_one_order_and_requires_both_settlement_and_committed_inventory
+    @database.connection.transaction(rollback: :always) do
+      @database.connection.run("UPDATE market.products SET status = 'active' WHERE sku = '0x1_xping_ion'")
+      now = Time.now.utc.round(6)
+      clock = -> { now }
+      market = ZeroXDA::Market
+      users = market::Identity::PostgresStore.new(database: @database)
+      identity = market::Identity::Service.new(store: users, clock: clock)
+      subject = "a" * 64
+      customer = identity.authenticate(provider: "nilx", provider_user_id: subject).user
+      broker = identity.authenticate(provider: "telegram", provider_user_id: 77, role: "broker").user
+      catalog = market::Catalog::Service.new(store: market::Catalog::PostgresStore.new(database: @database))
+      pricing = market::Pricing::Service.new(store: market::Pricing::PostgresStore.new(database: @database),
+                                             catalog: catalog, clock: clock)
+      listings = market::Listings::Service.new(store: market::Listings::PostgresStore.new(database: @database),
+                                               users: users, catalog: catalog, clock: clock)
+      listings.create(actor_user_id: broker.id, sku: "0x1_xping_ion", quantity: "2", price_amount: "1", currency: "USDT")
+      settlement = market::Settlement::ManualProvider.new(clock: clock,
+        store: market::Settlement::PostgresStore.new(database: @database))
+      provider = market::Providers::ManualProvider.new(key: "manual.default", clock: clock, quote_ttl: 600)
+      kernel = market::Core::Kernel.new(providers: { "manual.fulfillment" => provider }, settlement: settlement,
+        store: market::Adapters::PostgresStore.new(database: @database), clock: clock, id_generator: SecureRandom.method(:uuid))
+      service = market::Marketplace::Service.new(kernel: kernel, catalog: catalog, pricing: pricing, listings: listings,
+        settlement_provider: settlement)
+      ion = market::Marketplace::IonCheckout.new(database: @database, marketplace: service, catalog: catalog,
+                                                 pricing: pricing, instructions: "test only", clock: clock,
+                                                 settlement: settlement, network: "test", destination: "vault")
+      buyer = { "subject" => subject, "market_user_id" => customer.id }
+      assert_raises(ZeroXDA::Market::Core::Forbidden) { service.quote(customer_user_id: customer.id, sku: "0x1_xping_ion") }
+      assert_equal "available", ion.checkout(buyer, buy: false)[:status]
+      order = ion.checkout(buyer, buy: true)
+      assert_equal "pending", order[:status]
+      assert_equal order, ion.checkout(buyer, buy: true)
+      assert_nil ion.receipt(subject)
+      first = order[:order_id]
+      now += 601
+      assert_equal "available", ion.checkout(buyer, buy: false)[:status]
+      assert_equal "expired", settlement.find_by_order(first).state
+      assert_equal "released", listings.reservation_for_order(first).status
+      assert_equal "cancelled", kernel.find_order(first).status
+      browser = Rack::MockRequest.new(market::Transport::NilxBrowserAPI.new(
+        store: market::Identity::BrowserSessionStore.new(database: @database), identity_service: identity,
+        token: "h" * 32, ion: ion, clock: -> { now.to_i }
+      ))
+      auth = { "HTTP_AUTHORIZATION" => "Bearer #{"h" * 32}", "CONTENT_TYPE" => "application/json" }
+      visit = { subject: subject, point: "kyiv", seeds: "0", avaia: { latitude: 50, longitude: 30 },
+                recipient: "0x1sky", visit_id: "v" * 43, return_path: "/" }
+      handoff = browser.post("/handoffs", auth.merge(input: JSON.generate(visit)))
+      assert_equal 201, handoff.status
+      exchange = browser.post("/exchange", "HTTP_ORIGIN" => "https://nilx.one",
+        "CONTENT_TYPE" => "application/x-www-form-urlencoded", input: "code=#{JSON.parse(handoff.body).fetch('code')}")
+      assert_equal 303, exchange.status
+      headers = { "HTTP_COOKIE" => exchange["set-cookie"].split(";").first,
+                  "HTTP_ORIGIN" => "https://0xda-market.nilx.one", "HTTP_X_MARKET_CSRF" => "1",
+                  "CONTENT_TYPE" => "application/json" }
+      placed = browser.post("/ion", headers.merge(input: JSON.generate(market::Marketplace::IonCheckout::OFFER)))
+      assert_equal 200, placed.status
+      order = JSON.parse(placed.body, symbolize_names: true)
+      assert_equal "pending", order[:status]
+      refute order.key?(:subject)
+      assert_equal "vault", order[:destination]
+      assert_equal "test", order[:network]
+      refute_equal first, order[:order_id]
+      assert ion.handles?(first)
+      evidence = { "reference" => "test-ion", "received_usdt" => "11.99",
+                   "data" => { "network" => "test", "destination" => "vault",
+                               "sender" => "buyer", "memo" => order[:order_id] } }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: first, body: evidence) }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.except("received_usdt")) }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.merge("data" => {})) }
+      assert_nil ion.receipt(subject)
+      operator = Rack::MockRequest.new(market::Transport::ManualAPI.new(
+        provider: provider, token: "o" * 32, marketplace: service, settlement_provider: settlement, ion_checkout: ion
+      ))
+      confirmation = "/v1/market/orders/#{order[:order_id]}/payment/confirm"
+      lookup = auth.merge(input: JSON.generate(subject: subject))
+      assert_equal 404, browser.post("/ion/receipt", lookup).status
+      assert_equal 401, operator.post(confirmation, auth.merge(input: JSON.generate(evidence))).status
+      operator_headers = auth.merge("HTTP_AUTHORIZATION" => "Bearer #{"o" * 32}", input: JSON.generate(evidence))
+      2.times { assert_equal 200, operator.post(confirmation, operator_headers).status }
+      receipt = browser.post("/ion/receipt", lookup)
+      assert_equal 200, receipt.status
+      assert_equal({ "subject" => subject, "order_id" => order[:order_id], "sku" => "0x1_xping_ion",
+                     "amount" => "11.99", "currency" => "USDT", "status" => "paid" }, JSON.parse(receipt.body))
+      assert_nil ion.receipt("b" * 64)
+      assert_equal order[:order_id], ion.receipt(subject)[:order_id]
+      assert_equal "paid", ion.checkout(buyer, buy: true)[:status]
+      other = identity.authenticate(provider: "nilx", provider_user_id: "b" * 64).user
+      second = ion.checkout({ "subject" => "b" * 64, "market_user_id" => other.id }, buy: true)
+      evidence["data"]["memo"] = second[:order_id]
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: second[:order_id], body: evidence) }
+      assert_nil ion.receipt("b" * 64)
+
+      mismatch = evidence.merge("reference" => "short-payment", "received_usdt" => "11.98")
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: second[:order_id], body: mismatch) }
+      other_buyer = { "subject" => "b" * 64, "market_user_id" => other.id }
+      assert_equal "review", ion.checkout(other_buyer, buy: false)[:status]
+      now += 601
+      assert_equal "review", ion.checkout(other_buyer, buy: true)[:status]
+      assert_nil ion.receipt("b" * 64)
+    end
   end
 
   def test_broker_listings_survive_reconnection

@@ -92,7 +92,12 @@ class Ox1SubscriptionCatalogTest < Minitest::Test
 
   def test_localizations_and_safe_unavailability
     refute @catalog.products.any? { |product| product.sku.start_with?("0x1_") }
-    assert_equal 8, @catalog.admin_products.count { |product| product.sku.start_with?("0x1_") }
+    assert_equal 8, @catalog.admin_products.count { |product| product.metadata["family"] == "0x1_subscription" }
+    ion = @catalog.find_product("0x1_xping_ion")
+    assert_equal "inactive", ion.status
+    assert_equal ["USDT"], ion.metadata.fetch("payment_modes")
+    prices = @database.connection[Sequel.qualify(:market, :product_prices)]
+    assert_equal [BigDecimal("11.99")], prices.where(sku: ion.sku).select_map(:amount_usdt)
 
     english = @catalog.find_product("0x1_special_1m")
     assert_equal "0x1 Special Sub — 1 month", english.name

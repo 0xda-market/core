@@ -33,6 +33,7 @@ module ZeroXDA
             if current
               raise Core::Forbidden.new("buyer changed") unless current[:customer_user_id] == customer
               next OFFER.merge(status: "paid") if current[:paid]
+              next OFFER.merge(status: "review") if current[:transfer_ref]
               next pending(current) if current[:payable] && ready?
               next OFFER.merge(status: "review") unless current[:lapsed] && @settlement
               next OFFER.merge(status: "review") unless @settlement.expire_unpaid(order_id: current[:order_id])
@@ -72,29 +73,39 @@ module ZeroXDA
         # The operator checks the actual transfer and memo. Only an exact
         # confirmation can reserve its reference and commit inventory.
         def confirm(order_id:, body:)
-          @db.transaction(savepoint: true) do
+          result = @db.transaction(savepoint: true) do
             attempt = @orders.where(order_id: order_id).first
             raise Core::NotFound.new("ion_order", order_id) unless attempt
             @db.fetch("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", attempt[:subject]).all
             row = lookup(attempt[:subject])
             data = body.fetch("data", {})
             ref = body["reference"]
-            unless @settlement && row && row[:order_id] == order_id && (row[:payable] || row[:paid]) &&
+            unless @settlement && row && row[:order_id] == order_id && (row[:payable] || row[:paid] || row[:lapsed]) &&
                    ref.is_a?(String) && ref.match?(/\A[A-Za-z0-9:_-]{8,128}\z/) &&
-                   body["received_usdt"] == OFFER[:amount] && data.is_a?(Hash) &&
+                   body["received_usdt"].is_a?(String) && !body["received_usdt"].strip.empty? && data.is_a?(Hash) &&
                    data["memo"] == order_id && data["network"] == attempt[:network] &&
                    data["destination"] == attempt[:destination] && data["sender"].is_a?(String) &&
                    !data["sender"].strip.empty?
               raise Core::Conflict.new("verify the transfer and order manually", code: "ion_review_required")
             end
+            if row[:transfer_ref] && row[:transfer_ref] != ref
+              raise Core::Conflict.new("different transfer", code: "payment_reference_mismatch")
+            end
             if row[:paid]
-              raise Core::Conflict.new("different transfer", code: "payment_reference_mismatch") unless row[:transfer_ref] == ref
+              next :review unless body["received_usdt"] == OFFER[:amount]
               next @marketplace.find_order(customer_user_id: attempt[:customer_user_id], order_id: order_id)
             end
             @orders.where(order_id: order_id).update(transfer_ref: ref)
+            # Keep reported funds linked to this buyer even when the amount
+            # or deadline prevents settlement. Commit the hold before raising.
+            next :review unless row[:payable] && body["received_usdt"] == OFFER[:amount]
+
             proof = @settlement.confirm(order_id: order_id, reference: ref, received_usdt: OFFER[:amount], data: data)
             @marketplace.confirm_payment(order_id: order_id, reference: ref, settlement: proof)
           end
+          raise Core::Conflict.new("verify the transfer and order manually", code: "ion_review_required") if result == :review
+
+          result
         rescue Sequel::UniqueConstraintViolation
           raise Core::Conflict.new("transfer already used", code: "duplicate_transfer")
         end

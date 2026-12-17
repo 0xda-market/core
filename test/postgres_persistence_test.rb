@@ -363,6 +363,14 @@ class PostgresPersistenceTest < Minitest::Test
       evidence["data"]["memo"] = second[:order_id]
       assert_raises(market::Core::Conflict) { ion.confirm(order_id: second[:order_id], body: evidence) }
       assert_nil ion.receipt("b" * 64)
+
+      mismatch = evidence.merge("reference" => "short-payment", "received_usdt" => "11.98")
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: second[:order_id], body: mismatch) }
+      other_buyer = { "subject" => "b" * 64, "market_user_id" => other.id }
+      assert_equal "review", ion.checkout(other_buyer, buy: false)[:status]
+      now += 601
+      assert_equal "review", ion.checkout(other_buyer, buy: true)[:status]
+      assert_nil ion.receipt("b" * 64)
     end
   end
 

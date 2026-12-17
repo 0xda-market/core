@@ -123,6 +123,7 @@ class PostgresPersistenceTest < Minitest::Test
         027_issuer_order_terms
         028_market_point_addresses
         029_subscription_market_broker
+        030_xping_ion
       ],
       versions
     )

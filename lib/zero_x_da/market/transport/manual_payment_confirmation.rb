@@ -7,7 +7,8 @@ module ZeroXDA
     module Transport
       class ManualAPI
         module PaymentConfirmation
-          def initialize(marketplace: nil, settlement_provider: nil, **options)
+          def initialize(marketplace: nil, settlement_provider: nil, ion_checkout: nil, **options)
+            @ion_checkout = ion_checkout
             @marketplace = marketplace
             @settlement_provider = settlement_provider
             super(**options)
@@ -21,6 +22,10 @@ module ZeroXDA
             )
             if request.request_method == "POST" && match && @marketplace
               body = request_document(request)
+              if @ion_checkout&.handles?(match[1])
+                result = @ion_checkout.confirm(order_id: match[1], body: body)
+                return json_response(200, { "data" => present_payment_confirmed_order(result) })
+              end
               arguments = {
                 order_id: match[1],
                 reference: body.fetch("reference"),

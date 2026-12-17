@@ -270,7 +270,8 @@ class PostgresPersistenceTest < Minitest::Test
   def test_ion_uses_one_order_and_requires_both_settlement_and_committed_inventory
     @database.connection.transaction(rollback: :always) do
       @database.connection.run("UPDATE market.products SET status = 'active' WHERE sku = '0x1_xping_ion'")
-      clock = -> { Time.now.utc }
+      now = Time.now.utc.round(6)
+      clock = -> { now }
       market = ZeroXDA::Market
       users = market::Identity::PostgresStore.new(database: @database)
       identity = market::Identity::Service.new(store: users, clock: clock)
@@ -291,7 +292,8 @@ class PostgresPersistenceTest < Minitest::Test
       service = market::Marketplace::Service.new(kernel: kernel, catalog: catalog, pricing: pricing, listings: listings,
         settlement_provider: settlement)
       ion = market::Marketplace::IonCheckout.new(database: @database, marketplace: service, catalog: catalog,
-                                                 pricing: pricing, instructions: "test only")
+                                                 pricing: pricing, instructions: "test only", clock: clock,
+                                                 settlement: settlement, network: "test", destination: "vault")
       buyer = { "subject" => subject, "market_user_id" => customer.id }
       assert_raises(ZeroXDA::Market::Core::Forbidden) { service.quote(customer_user_id: customer.id, sku: "0x1_xping_ion") }
       assert_equal "available", ion.checkout(buyer, buy: false)[:status]
@@ -299,12 +301,32 @@ class PostgresPersistenceTest < Minitest::Test
       assert_equal "pending", order[:status]
       assert_equal order, ion.checkout(buyer, buy: true)
       assert_nil ion.receipt(subject)
-      settlement.confirm(order_id: order[:order_id], reference: "test-ion", received_usdt: "11.99")
+      first = order[:order_id]
+      now += 601
+      assert_equal "available", ion.checkout(buyer, buy: false)[:status]
+      assert_equal "expired", settlement.find_by_order(first).state
+      assert_equal "released", listings.reservation_for_order(first).status
+      assert_equal "cancelled", kernel.find_order(first).status
+      order = ion.checkout(buyer, buy: true)
+      refute_equal first, order[:order_id]
+      assert ion.handles?(first)
+      evidence = { "reference" => "test-ion", "received_usdt" => "11.99",
+                   "data" => { "network" => "test", "destination" => "vault",
+                               "sender" => "buyer", "memo" => order[:order_id] } }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: first, body: evidence) }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.except("received_usdt")) }
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.merge("data" => {})) }
       assert_nil ion.receipt(subject)
-      service.confirm_payment(order_id: order[:order_id], reference: "test-ion")
+      ion.confirm(order_id: order[:order_id], body: evidence)
+      ion.confirm(order_id: order[:order_id], body: evidence)
       assert_nil ion.receipt("b" * 64)
       assert_equal order[:order_id], ion.receipt(subject)[:order_id]
       assert_equal "paid", ion.checkout(buyer, buy: true)[:status]
+      other = identity.authenticate(provider: "nilx", provider_user_id: "b" * 64).user
+      second = ion.checkout({ "subject" => "b" * 64, "market_user_id" => other.id }, buy: true)
+      evidence["data"]["memo"] = second[:order_id]
+      assert_raises(market::Core::Conflict) { ion.confirm(order_id: second[:order_id], body: evidence) }
+      assert_nil ion.receipt("b" * 64)
     end
   end
 

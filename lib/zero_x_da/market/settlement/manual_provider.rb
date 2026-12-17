@@ -72,6 +72,19 @@ module ZeroXDA
           @store.find_by_order(order_id)
         end
 
+        def expire_unpaid(order_id:)
+          @store.transaction do |store|
+            current = store.find_by_order(order_id)
+            next false unless current&.pending? && current.expired?(at: current_time)
+            next false if current.received_usdt || current.external_reference
+
+            expired = rebuild(current, state: "expired", updated_at: current_time)
+            store.replace(expired, expected_version: current.version)
+            append_event(expired, store: store)
+            true
+          end
+        end
+
         # Trusted operator action. It is intentionally outside the generic
         # settlement port: automated adapters will observe their own provider.
         def confirm(order_id:, reference:, data: {}, received_usdt: nil)

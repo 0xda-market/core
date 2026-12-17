@@ -285,7 +285,7 @@ class PostgresPersistenceTest < Minitest::Test
       listings.create(actor_user_id: broker.id, sku: "0x1_xping_ion", quantity: "2", price_amount: "1", currency: "USDT")
       settlement = market::Settlement::ManualProvider.new(clock: clock,
         store: market::Settlement::PostgresStore.new(database: @database))
-      provider = market::Providers::ManualProvider.new(key: "manual.default", clock: clock)
+      provider = market::Providers::ManualProvider.new(key: "manual.default", clock: clock, quote_ttl: 600)
       kernel = market::Core::Kernel.new(providers: { "manual.fulfillment" => provider }, settlement: settlement,
         store: market::Adapters::PostgresStore.new(database: @database), clock: clock, id_generator: SecureRandom.method(:uuid))
       service = market::Marketplace::Service.new(kernel: kernel, catalog: catalog, pricing: pricing, listings: listings,
@@ -293,6 +293,7 @@ class PostgresPersistenceTest < Minitest::Test
       ion = market::Marketplace::IonCheckout.new(database: @database, marketplace: service, catalog: catalog,
                                                  pricing: pricing, instructions: "test only")
       buyer = { "subject" => subject, "market_user_id" => customer.id }
+      assert_raises(ZeroXDA::Market::Core::Forbidden) { service.quote(customer_user_id: customer.id, sku: "0x1_xping_ion") }
       assert_equal "available", ion.checkout(buyer, buy: false)[:status]
       order = ion.checkout(buyer, buy: true)
       assert_equal "pending", order[:status]

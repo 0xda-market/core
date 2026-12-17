@@ -29,7 +29,7 @@ module ZeroXDA
             @db.fetch("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", subject).all
             current = lookup(subject)
             if current
-              raise Core::Forbidden.new("buyer changed", code: "buyer_changed") unless current[:customer_user_id] == customer
+              raise Core::Forbidden.new("buyer changed") unless current[:customer_user_id] == customer
               next OFFER.merge(status: "paid") if current[:paid]
               next pending(current) if current[:payable] && !@instructions.empty?
               next OFFER.merge(status: "review") unless current[:retryable]

@@ -15,6 +15,10 @@ require "zero_x_da/market/catalog/service"
 require "zero_x_da/market/listings/postgres_store"
 require "zero_x_da/market/listings/service"
 
+require "rack/mock"
+require "zero_x_da/market/transport/manual_api"
+require "zero_x_da/market/transport/manual_payment_confirmation"
+require "zero_x_da/market/transport/nilx_browser_api"
 require "zero_x_da/market/marketplace/ion_checkout"
 require "zero_x_da/market/marketplace/service"
 require "zero_x_da/market/pricing/postgres_store"
@@ -307,7 +311,28 @@ class PostgresPersistenceTest < Minitest::Test
       assert_equal "expired", settlement.find_by_order(first).state
       assert_equal "released", listings.reservation_for_order(first).status
       assert_equal "cancelled", kernel.find_order(first).status
-      order = ion.checkout(buyer, buy: true)
+      browser = Rack::MockRequest.new(market::Transport::NilxBrowserAPI.new(
+        store: market::Identity::BrowserSessionStore.new(database: @database), identity_service: identity,
+        token: "h" * 32, ion: ion, clock: -> { now.to_i }
+      ))
+      auth = { "HTTP_AUTHORIZATION" => "Bearer #{"h" * 32}", "CONTENT_TYPE" => "application/json" }
+      visit = { subject: subject, point: "kyiv", seeds: "0", avaia: { latitude: 50, longitude: 30 },
+                recipient: "0x1sky", visit_id: "v" * 43, return_path: "/" }
+      handoff = browser.post("/handoffs", auth.merge(input: JSON.generate(visit)))
+      assert_equal 201, handoff.status
+      exchange = browser.post("/exchange", "HTTP_ORIGIN" => "https://nilx.one",
+        "CONTENT_TYPE" => "application/x-www-form-urlencoded", input: "code=#{JSON.parse(handoff.body).fetch('code')}")
+      assert_equal 303, exchange.status
+      headers = { "HTTP_COOKIE" => exchange["set-cookie"].split(";").first,
+                  "HTTP_ORIGIN" => "https://0xda-market.nilx.one", "HTTP_X_MARKET_CSRF" => "1",
+                  "CONTENT_TYPE" => "application/json" }
+      placed = browser.post("/ion", headers.merge(input: JSON.generate(market::Marketplace::IonCheckout::OFFER)))
+      assert_equal 200, placed.status
+      order = JSON.parse(placed.body, symbolize_names: true)
+      assert_equal "pending", order[:status]
+      refute order.key?(:subject)
+      assert_equal "vault", order[:destination]
+      assert_equal "test", order[:network]
       refute_equal first, order[:order_id]
       assert ion.handles?(first)
       evidence = { "reference" => "test-ion", "received_usdt" => "11.99",
@@ -317,8 +342,19 @@ class PostgresPersistenceTest < Minitest::Test
       assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.except("received_usdt")) }
       assert_raises(market::Core::Conflict) { ion.confirm(order_id: order[:order_id], body: evidence.merge("data" => {})) }
       assert_nil ion.receipt(subject)
-      ion.confirm(order_id: order[:order_id], body: evidence)
-      ion.confirm(order_id: order[:order_id], body: evidence)
+      operator = Rack::MockRequest.new(market::Transport::ManualAPI.new(
+        provider: provider, token: "o" * 32, marketplace: service, settlement_provider: settlement, ion_checkout: ion
+      ))
+      confirmation = "/v1/market/orders/#{order[:order_id]}/payment/confirm"
+      lookup = auth.merge(input: JSON.generate(subject: subject))
+      assert_equal 404, browser.post("/ion/receipt", lookup).status
+      assert_equal 401, operator.post(confirmation, auth.merge(input: JSON.generate(evidence))).status
+      operator_headers = auth.merge("HTTP_AUTHORIZATION" => "Bearer #{"o" * 32}", input: JSON.generate(evidence))
+      2.times { assert_equal 200, operator.post(confirmation, operator_headers).status }
+      receipt = browser.post("/ion/receipt", lookup)
+      assert_equal 200, receipt.status
+      assert_equal({ "subject" => subject, "order_id" => order[:order_id], "sku" => "0x1_xping_ion",
+                     "amount" => "11.99", "currency" => "USDT", "status" => "paid" }, JSON.parse(receipt.body))
       assert_nil ion.receipt("b" * 64)
       assert_equal order[:order_id], ion.receipt(subject)[:order_id]
       assert_equal "paid", ion.checkout(buyer, buy: true)[:status]

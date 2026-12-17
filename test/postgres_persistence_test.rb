@@ -15,6 +15,14 @@ require "zero_x_da/market/catalog/service"
 require "zero_x_da/market/listings/postgres_store"
 require "zero_x_da/market/listings/service"
 
+require "zero_x_da/market/marketplace/ion_checkout"
+require "zero_x_da/market/marketplace/service"
+require "zero_x_da/market/pricing/postgres_store"
+require "zero_x_da/market/pricing/service"
+require "zero_x_da/market/settlement/manual_provider"
+require "zero_x_da/market/settlement/postgres_store"
+require "zero_x_da/market/settlement/integration"
+
 class PostgresPersistenceTest < Minitest::Test
   DATABASE_URL = ENV["TEST_DATABASE_URL"]
 
@@ -257,6 +265,46 @@ class PostgresPersistenceTest < Minitest::Test
     assert_equal first.user.id, second.user.id
     assert_equal first.identity.id, second.identity.id
     assert_equal "770", second.identity.provider_data.fetch("chat_id")
+  end
+
+  def test_ion_uses_one_order_and_requires_both_settlement_and_committed_inventory
+    @database.connection.transaction(rollback: :always) do
+      @database.connection.run("UPDATE market.products SET status = 'active' WHERE sku = '0x1_xping_ion'")
+      clock = -> { Time.now.utc }
+      market = ZeroXDA::Market
+      users = market::Identity::PostgresStore.new(database: @database)
+      identity = market::Identity::Service.new(store: users, clock: clock)
+      subject = "a" * 64
+      customer = identity.authenticate(provider: "nilx", provider_user_id: subject).user
+      broker = identity.authenticate(provider: "telegram", provider_user_id: 77, role: "broker").user
+      catalog = market::Catalog::Service.new(store: market::Catalog::PostgresStore.new(database: @database))
+      pricing = market::Pricing::Service.new(store: market::Pricing::PostgresStore.new(database: @database),
+                                             catalog: catalog, clock: clock)
+      listings = market::Listings::Service.new(store: market::Listings::PostgresStore.new(database: @database),
+                                               users: users, catalog: catalog, clock: clock)
+      listings.create(actor_user_id: broker.id, sku: "0x1_xping_ion", quantity: "2", price_amount: "1", currency: "USDT")
+      settlement = market::Settlement::ManualProvider.new(clock: clock,
+        store: market::Settlement::PostgresStore.new(database: @database))
+      provider = market::Providers::ManualProvider.new(key: "manual.default", clock: clock)
+      kernel = market::Core::Kernel.new(providers: { "manual.fulfillment" => provider }, settlement: settlement,
+        store: market::Adapters::PostgresStore.new(database: @database), clock: clock, id_generator: SecureRandom.method(:uuid))
+      service = market::Marketplace::Service.new(kernel: kernel, catalog: catalog, pricing: pricing, listings: listings,
+        settlement_provider: settlement)
+      ion = market::Marketplace::IonCheckout.new(database: @database, marketplace: service, catalog: catalog,
+                                                 pricing: pricing, instructions: "test only")
+      buyer = { "subject" => subject, "market_user_id" => customer.id }
+      assert_equal "available", ion.checkout(buyer, buy: false)[:status]
+      order = ion.checkout(buyer, buy: true)
+      assert_equal "pending", order[:status]
+      assert_equal order, ion.checkout(buyer, buy: true)
+      assert_nil ion.receipt(subject)
+      settlement.confirm(order_id: order[:order_id], reference: "test-ion", received_usdt: "11.99")
+      assert_nil ion.receipt(subject)
+      service.confirm_payment(order_id: order[:order_id], reference: "test-ion")
+      assert_nil ion.receipt("b" * 64)
+      assert_equal order[:order_id], ion.receipt(subject)[:order_id]
+      assert_equal "paid", ion.checkout(buyer, buy: true)[:status]
+    end
   end
 
   def test_broker_listings_survive_reconnection

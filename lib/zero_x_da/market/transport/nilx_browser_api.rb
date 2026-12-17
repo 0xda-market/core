@@ -25,17 +25,41 @@ module ZeroXDA
         MARKET_OWNER = "0xda-market"
 
         def initialize(store:, identity_service:, token:, clock: -> { Time.now.to_i }, issuer_orders: nil, denominations: nil,
-                       points: nil)
+                       points: nil, ion: nil)
           raise ArgumentError, "handoff token must have at least 32 bytes" if token.to_s.bytesize < 32
 
           @store, @identity, @clock = store, identity_service, clock
           @auth = BearerAuth.new(token: token)
           @orders, @denominations = issuer_orders, denominations
           @points = points
+          @ion = ion
         end
 
         def call(env)
           request = Rack::Request.new(env)
+          if request.path_info == "/ion/receipt" && request.post?
+            return response(401, error: "unauthorized") unless @auth.authorized?(request)
+            payload = JSON.parse(request.body.read(256))
+            raise ArgumentError unless payload.is_a?(Hash)
+            subject = payload.fetch("subject")
+            raise ArgumentError unless subject.is_a?(String) && subject.match?(/\A[a-f0-9]{64}\z/)
+
+            receipt = @ion&.receipt(subject)
+            return receipt ? response(200, receipt) : response(404, error: "no_receipt")
+          end
+          if request.path_info == "/ion" && (request.get? || request.post?)
+            return response(503, error: "checkout_unavailable") unless @ion
+            context = @store.read(digest(request.cookies[COOKIE].to_s), "session", @clock.call)
+            return response(401, error: "session_required") unless context && context["visit_id"] && context["recipient"]
+            if request.post?
+              return response(403, error: "origin_rejected") unless request.get_header("HTTP_ORIGIN") == TARGET
+              return response(403, error: "csrf_required") unless request.get_header("HTTP_X_MARKET_CSRF") == "1"
+              return response(415, error: "json_required") unless request.media_type == "application/json"
+              expected = { "sku" => "0x1_xping_ion", "currency" => "USDT", "amount" => "11.99" }
+              raise ArgumentError unless JSON.parse(request.body.read(512)) == expected
+            end
+            return response(200, @ion.checkout(context, buy: request.post?))
+          end
           if request.path_info == "/offers" || request.path_info.start_with?("/orders")
             return checkout(request)
           end

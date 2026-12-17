@@ -208,9 +208,14 @@ unless ENV.fetch("NILX_BROWSER_HANDOFF_TOKEN", "").empty?
   require_relative "lib/zero_x_da/market/transport/nilx_browser_api"
   require_relative "lib/zero_x_da/market/points/postgres_store"
   require_relative "lib/zero_x_da/market/points/service"
+  require_relative "lib/zero_x_da/market/marketplace/ion_checkout"
+  ion = ZeroXDA::Market::Marketplace::IonCheckout.new(
+    database: database, marketplace: marketplace, catalog: catalog, pricing: pricing,
+    instructions: (ENV["NILX_ION_USDT_INSTRUCTIONS"] if settlements.manual && !mock_payment_enabled)
+  )
   applications["/nilx-browser"] = ZeroXDA::Market::Transport::NilxBrowserAPI.new(
     store: ZeroXDA::Market::Identity::BrowserSessionStore.new(database: database),
-    identity_service: identity_service, token: ENV.fetch("NILX_BROWSER_HANDOFF_TOKEN"),
+    identity_service: identity_service, token: ENV.fetch("NILX_BROWSER_HANDOFF_TOKEN"), ion: ion,
     issuer_orders: nilx_checkout ? issuer_orders : nil,
     denominations: denominations,
     points: ZeroXDA::Market::Points::Service.new(store: ZeroXDA::Market::Points::PostgresStore.new(database: database))
